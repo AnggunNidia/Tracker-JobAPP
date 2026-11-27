@@ -1,0 +1,6 @@
+{
+  "name": "KarirRadar",
+  "description": "Personal job radar, AI requirement matcher, application pipeline tracker, and Excel exporter.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
