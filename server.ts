@@ -43,6 +43,38 @@ function sanitizeHttpUrl(raw: unknown): string {
   }
 }
 
+function cleanLinkedInJobUrl(raw: string): string {
+  const safe = sanitizeHttpUrl(raw);
+  if (!safe) return '';
+  try {
+    const parsed = new URL(safe);
+    if (parsed.hostname.includes('linkedin.com') && parsed.pathname.includes('/jobs/view/')) {
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+    return safe;
+  } catch {
+    return safe;
+  }
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#x27;/g, "'")
+    .replace(/&#x2F;/g, '/')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripHtmlTags(input: string): string {
+  return decodeHtmlEntities(input.replace(/<[^>]+>/g, ' '));
+}
+
 function sanitizeText(raw: unknown, maxLen = 4000): string {
   if (typeof raw !== 'string') return '';
   return raw.trim().slice(0, maxLen);
@@ -72,27 +104,260 @@ function clampScore(val: unknown): number {
   return Math.max(0, Math.min(100, Math.round(num)));
 }
 
-function extractJsonArrayFromText(text: string): unknown[] {
-  const trimmed = text.trim();
-  const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fencedMatch ? fencedMatch[1].trim() : trimmed;
+function formatGeminiError(error: unknown): { status: number; message: string } {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  if (raw.includes('GEMINI_API_KEY')) {
+    return {
+      status: 500,
+      message: 'API Key Gemini belum dikonfigurasi. Silakan periksa panel Settings > Secrets.',
+    };
+  }
+  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('"code":429') || raw.includes('429')) {
+    return {
+      status: 429,
+      message:
+        'Kuota Gemini API sedang mencapai batas sementara. Coba lagi beberapa saat lagi atau cek kuota/billing di panel Settings > Secrets.',
+    };
+  }
+  if (
+    raw.includes('API_KEY_INVALID') ||
+    raw.includes('PERMISSION_DENIED') ||
+    raw.includes('"code":403') ||
+    raw.includes('"code":400')
+  ) {
+    return {
+      status: 400,
+      message: 'API Key Gemini tidak valid atau tidak memiliki izin. Silakan periksa di Settings > Secrets.',
+    };
+  }
+  return {
+    status: 500,
+    message: raw || 'Terjadi kendala saat memproses permintaan.',
+  };
+}
 
-  const firstBracket = candidate.indexOf('[');
-  const lastBracket = candidate.lastIndexOf(']');
-  if (firstBracket === -1 || lastBracket === -1 || lastBracket <= firstBracket) {
-    return [];
+interface ScrapedJobSeed {
+  title: string;
+  company: string;
+  location: string;
+  workMode: string;
+  source: string;
+  url: string;
+  postedHint: string;
+  rawSnippet: string;
+}
+
+function normalizeLinkedInLocation(rawLocation: string): string {
+  const primary = rawLocation.split('/')[0]?.trim() || rawLocation.trim();
+  if (!primary || primary.toLowerCase() === 'remote') return 'Indonesia';
+  return primary;
+}
+
+async function scrapeLinkedInJobs(
+  keywords: string,
+  location: string,
+  workMode: string
+): Promise<ScrapedJobSeed[]> {
+  const params = new URLSearchParams({
+    keywords,
+    location: normalizeLinkedInLocation(location),
+    start: '0',
+  });
+
+  if (workMode === 'Remote') params.set('f_WT', '2');
+  else if (workMode === 'Hybrid') params.set('f_WT', '3');
+  else if (workMode === 'On-site') params.set('f_WT', '1');
+
+  const targetUrl = `https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?${params.toString()}`;
+  const response = await fetch(targetUrl, {
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+      Accept: 'text/html,application/xhtml+xml',
+    },
+    signal: AbortSignal.timeout(9000),
+  });
+
+  if (!response.ok) {
+    throw new Error(`LinkedIn returned HTTP ${response.status}`);
   }
 
+  const html = await response.text();
+  const cards = html.match(/<li[\s\S]*?<\/li>/g) ?? [];
+  const jobs: ScrapedJobSeed[] = [];
+
+  for (const card of cards) {
+    const linkMatch =
+      card.match(/<a[^>]*class="[^"]*base-card__full-link[^"]*"[^>]*href="([^"]+)"/i) ||
+      card.match(/href="(https:\/\/[^"]*linkedin\.com\/jobs\/view\/[^"]+)"/i);
+    const titleMatch = card.match(/<h3[^>]*class="[^"]*base-search-card__title[^"]*"[^>]*>([\s\S]*?)<\/h3>/i);
+    const companyMatch = card.match(/<h4[^>]*class="[^"]*base-search-card__subtitle[^"]*"[^>]*>([\s\S]*?)<\/h4>/i);
+    const locMatch = card.match(/<span[^>]*class="[^"]*job-search-card__location[^"]*"[^>]*>([\s\S]*?)<\/span>/i);
+    const timeMatch = card.match(/<time[^>]*>([\s\S]*?)<\/time>/i);
+    const dateAttrMatch = card.match(/<time[^>]*datetime="([^"]+)"/i);
+
+    const title = titleMatch ? stripHtmlTags(titleMatch[1]) : '';
+    const company = companyMatch ? stripHtmlTags(companyMatch[1]) : '';
+    const jobLoc = locMatch ? stripHtmlTags(locMatch[1]) : normalizeLinkedInLocation(location);
+    const url = linkMatch ? cleanLinkedInJobUrl(decodeHtmlEntities(linkMatch[1])) : '';
+    const timeText = timeMatch ? stripHtmlTags(timeMatch[1]) : '';
+    const dateAttr = dateAttrMatch ? dateAttrMatch[1].trim() : '';
+    const postedHint = timeText || dateAttr || 'Aktif';
+
+    if (!title || !company || !url) continue;
+
+    const inferredMode =
+      workMode !== 'All'
+        ? workMode
+        : /remote/i.test(`${title} ${jobLoc}`)
+        ? 'Remote'
+        : 'Hybrid / On-site';
+
+    jobs.push({
+      title,
+      company,
+      location: jobLoc,
+      workMode: inferredMode,
+      source: 'LinkedIn',
+      url,
+      postedHint,
+      rawSnippet: `${title} di ${company} (${jobLoc})`,
+    });
+
+    if (jobs.length >= 12) break;
+  }
+
+  return jobs;
+}
+
+async function fetchRemotiveJobs(keywords: string): Promise<ScrapedJobSeed[]> {
   try {
-    const parsed = JSON.parse(candidate.slice(firstBracket, lastBracket + 1));
-    return Array.isArray(parsed) ? parsed : [];
+    const url = `https://remotive.com/api/remote-jobs?search=${encodeURIComponent(keywords)}&limit=6`;
+    const response = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!response.ok) return [];
+    const data = (await response.json()) as { jobs?: Array<Record<string, unknown>> };
+    const list = Array.isArray(data.jobs) ? data.jobs : [];
+
+    return list
+      .map((item) => {
+        const jobUrl = sanitizeHttpUrl(item.url);
+        const title = sanitizeText(item.title, 140);
+        const company = sanitizeText(item.company_name, 120);
+        if (!jobUrl || !title || !company) return null;
+
+        const tags = Array.isArray(item.tags)
+          ? item.tags.filter((t): t is string => typeof t === 'string').slice(0, 8).join(', ')
+          : '';
+        const desc = stripHtmlTags(sanitizeText(item.description, 1500)).slice(0, 500);
+
+        return {
+          title,
+          company,
+          location: sanitizeText(item.candidate_required_location, 100) || 'Worldwide / Remote',
+          workMode: 'Remote',
+          source: 'Remotive',
+          url: jobUrl,
+          postedHint: sanitizeText(item.publication_date, 20).slice(0, 10) || 'Aktif',
+          rawSnippet: tags ? `Tags: ${tags}. ${desc}` : desc,
+        };
+      })
+      .filter((item): item is ScrapedJobSeed => item !== null);
   } catch {
     return [];
   }
 }
 
+function buildDeterministicMatch(
+  seed: ScrapedJobSeed,
+  role: string,
+  skills: string[],
+  mustHaveRequirements: string,
+  experienceSummary: string,
+  fullName: string
+) {
+  const haystack = `${seed.title} ${seed.company} ${seed.location} ${seed.rawSnippet}`.toLowerCase();
+  const roleTokens = role
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length >= 3);
+
+  const roleMatches = roleTokens.filter((tok) => haystack.includes(tok));
+  const roleRatio = roleTokens.length > 0 ? roleMatches.length / roleTokens.length : 0.5;
+
+  const skillAliases: Record<string, string[]> = {
+    'microsoft excel': ['excel', 'spreadsheet', 'vlookup', 'xlookup', 'pivot'],
+    postgresql: ['postgres', 'postgresql', 'sql'],
+    sql: ['sql', 'postgresql', 'mysql', 'bigquery', 'query'],
+    'power bi': ['power bi', 'powerbi', 'bi', 'dashboard', 'dax'],
+    python: ['python', 'pandas', 'matplotlib'],
+    'google sheets': ['google sheets', 'spreadsheet', 'apps script'],
+    'data cleaning': ['data cleaning', 'cleansing', 'data quality'],
+    'data validation': ['data validation', 'validasi', 'accuracy', 'reconciliation'],
+    'operational reporting': ['reporting', 'laporan', 'dashboard', 'analyst'],
+  };
+
+  const matchedSkills = skills.filter((skill) => {
+    const lower = skill.toLowerCase();
+    const aliases = skillAliases[lower] ?? [lower];
+    return aliases.some((alias) => haystack.includes(alias));
+  });
+  const missingSkills = skills
+    .filter((skill) => !matchedSkills.includes(skill))
+    .slice(0, 4);
+
+  const scoreFromRole = Math.round(roleRatio * 60);
+  const scoreFromSkills =
+    skills.length > 0
+      ? Math.round((matchedSkills.length / Math.min(skills.length, 6)) * 25)
+      : 15;
+  const sourceBonus = seed.source === 'LinkedIn' ? 12 : 10;
+  const matchScore = Math.max(42, Math.min(95, scoreFromRole + scoreFromSkills + sourceBonus));
+
+  const requirementsSummary =
+    seed.rawSnippet.length > 60
+      ? seed.rawSnippet.slice(0, 260)
+      : `Lowongan ${seed.title} di ${seed.company} (${seed.location}). Klik Buka & Apply untuk melihat detail requirements lengkap di ${seed.source}.`;
+
+  const verdictParts = [
+    roleMatches.length > 0
+      ? `Judul posisi selaras dengan target ${role}.`
+      : `Posisi terkait dengan pencarian ${role}.`,
+    matchedSkills.length > 0
+      ? `Terdeteksi kecocokan langsung pada skill: ${matchedSkills.join(', ')}.`
+      : `Perlu meninjau detail deskripsi di halaman lowongan untuk mencocokkan skill (${skills.slice(0, 4).join(', ')}).`,
+    mustHaveRequirements ? `Pastikan syarat pribadimu (${mustHaveRequirements.slice(0, 90)}) terpenuhi di halaman detail.` : '',
+  ].filter(Boolean);
+
+  const candidateSign = fullName && fullName !== 'Kandidat' ? fullName : '[Nama Kamu]';
+  const topSkills = (matchedSkills.length > 0 ? matchedSkills : skills).slice(0, 4).join(', ');
+  const expSnippet = experienceSummary ? experienceSummary.slice(0, 160) : `pengalaman di bidang ${role}`;
+
+  const coverLetterDraft = `Halo Tim Rekrutmen ${seed.company},\n\nSaya tertarik melamar posisi ${seed.title}. Saya memiliki keahlian di ${topSkills || role} serta latar belakang ${expSnippet}.\n\nSaya sangat antusias untuk berdiskusi lebih lanjut mengenai kontribusi yang dapat saya berikan di ${seed.company}.\n\nTerima kasih,\n${candidateSign}`;
+
+  return {
+    requirementsSummary,
+    matchScore,
+    matchedSkills,
+    missingSkills,
+    requirementVerdict: verdictParts.join(' '),
+    coverLetterDraft,
+  };
+}
+
 const app = express();
 app.use(express.json({ limit: '1mb' }));
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+    version: '2.0',
+  });
+});
 
 app.post('/api/jobs/search', async (req, res) => {
   try {
@@ -105,114 +370,195 @@ app.post('/api/jobs/search', async (req, res) => {
     const mustHaveRequirements = sanitizeText(body.mustHaveRequirements, 600);
     const experienceSummary = sanitizeText(body.experienceSummary, 1200);
     const extraKeywords = sanitizeText(body.extraKeywords, 150);
+    const fullName = sanitizeText(body.fullName, 80);
 
     if (!role) {
       res.status(400).json({ error: 'Posisi target wajib diisi sebelum mencari lowongan.' });
       return;
     }
 
-    const ai = getAiClient();
+    const searchKeywords = [role, extraKeywords].filter(Boolean).join(' ');
 
-    const sourceInstruction =
-      sourceScope === 'linkedin'
-        ? 'Prioritaskan pencarian lowongan kerja aktif dari LinkedIn (site:linkedin.com/jobs) dan sertakan link langsung halaman lowongan LinkedIn apabila ditemukan di hasil pencarian.'
-        : 'Cari lowongan kerja aktif dari LinkedIn (linkedin.com/jobs) maupun portal karir terkemuka lainnya (seperti JobStreet, Kalibrr, Glints, Tech in Asia, atau halaman karir resmi perusahaan).';
+    const [linkedInSeeds, remotiveSeeds] = await Promise.all([
+      scrapeLinkedInJobs(searchKeywords, location, workMode).catch(() => [] as ScrapedJobSeed[]),
+      sourceScope === 'all' ? fetchRemotiveJobs(searchKeywords) : Promise.resolve([] as ScrapedJobSeed[]),
+    ]);
 
-    const prompt = `Kamu adalah asisten riset lowongan kerja profesional.
-Tugas: Gunakan Google Search untuk mencari 6 sampai 8 lowongan kerja nyata dan relevan yang sesuai dengan profil kandidat berikut.
+    const combinedSeeds = [...linkedInSeeds, ...remotiveSeeds].slice(0, 10);
 
-Profil Kandidat:
+    if (combinedSeeds.length === 0) {
+      res.json({
+        jobs: [],
+        groundingSources: [
+          {
+            title: `Pencarian LinkedIn: ${searchKeywords}`,
+            uri: `https://www.linkedin.com/jobs/search/?keywords=${encodeURIComponent(searchKeywords)}&location=${encodeURIComponent(normalizeLinkedInLocation(location))}`,
+          },
+        ],
+        aiNotice: null,
+      });
+      return;
+    }
+
+    let enrichedByIndex = new Map<
+      number,
+      {
+        matchScore: number;
+        matchedSkills: string[];
+        missingSkills: string[];
+        requirementsSummary: string;
+        requirementVerdict: string;
+        coverLetterDraft: string;
+      }
+    >();
+    let aiNotice: string | null = null;
+
+    if (process.env.GEMINI_API_KEY) {
+      try {
+        const ai = getAiClient();
+        const jobsPayload = combinedSeeds.map((job, idx) => ({
+          index: idx,
+          title: job.title,
+          company: job.company,
+          location: job.location,
+          source: job.source,
+          snippet: job.rawSnippet,
+        }));
+
+        const aiPromise = ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: `Evaluasi daftar lowongan kerja nyata berikut untuk kandidat:
 - Posisi Target: ${role}
-- Lokasi Preferensi: ${location}
-- Mode Kerja: ${workMode === 'All' ? 'Bebas (Remote/Hybrid/On-site)' : workMode}
-- Keahlian Utama: ${skills.length > 0 ? skills.join(', ') : 'Tidak dirinci'}
-- Syarat Khusus / Requirements yang Diinginkan: ${mustHaveRequirements || 'Sesuai standar posisi'}
-- Ringkasan Pengalaman: ${experienceSummary || 'Tidak dirinci'}
-- Kata Kunci Tambahan: ${extraKeywords || '-'}
+- Keahlian: ${skills.join(', ') || '-'}
+- Syarat Khusus: ${mustHaveRequirements || '-'}
+- Pengalaman: ${experienceSummary || '-'}
 
-Instruksi Pencarian:
-${sourceInstruction}
-Evaluasi kecocokan requirements masing-masing lowongan terhadap keahlian kandidat secara objektif.
-Buat juga draf pesan lamaran / cover letter singkat (3-4 kalimat, profesional, siap pakai) untuk masing-masing lowongan.
+Lowongan:
+${JSON.stringify(jobsPayload)}
 
-Format Output:
-Kembalikan HANYA sebuah JSON array valid (boleh dibungkus \`\`\`json ... \`\`\`) berisi objek dengan field persis berikut:
-[
-  {
-    "title": "Nama posisi lowongan",
-    "company": "Nama perusahaan",
-    "location": "Kota / Negara",
-    "workMode": "Remote | Hybrid | On-site",
-    "source": "LinkedIn | Glints | Kalibrr | JobStreet | Career Page",
-    "url": "URL halaman lowongan yang valid dari hasil pencarian (https://...)",
-    "postedHint": "Contoh: Baru-baru ini / 2 hari lalu / Aktif",
-    "requirementsSummary": "Ringkasan 2 kalimat tentang requirement utama lowongan ini",
-    "matchScore": 85,
-    "matchedSkills": ["Skill 1", "Skill 2"],
-    "missingSkills": ["Skill yang belum ada di profil"],
-    "requirementVerdict": "Alasan singkat mengapa lowongan ini cocok atau kurang cocok dengan profil kandidat",
-    "coverLetterDraft": "Draf pesan singkat untuk rekruter / cover letter"
-  }
-]`;
+Untuk setiap item berdasarkan "index", berikan skor kecocokan realistis (0-100), skill yang cocok, skill gap, ringkasan 1-2 kalimat, alasan kecocokan dalam Bahasa Indonesia, dan draf pesan singkat ke rekruter (3 kalimat).`,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  index: { type: Type.INTEGER },
+                  matchScore: { type: Type.INTEGER },
+                  matchedSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  missingSkills: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  requirementsSummary: { type: Type.STRING },
+                  requirementVerdict: { type: Type.STRING },
+                  coverLetterDraft: { type: Type.STRING },
+                },
+                required: [
+                  'index',
+                  'matchScore',
+                  'matchedSkills',
+                  'missingSkills',
+                  'requirementsSummary',
+                  'requirementVerdict',
+                  'coverLetterDraft',
+                ],
+              },
+            },
+          },
+        });
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        tools: [{ googleSearch: {} }],
-      },
-    });
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          setTimeout(() => reject(new Error('AI_ENRICHMENT_TIMEOUT')), 12000);
+        });
 
-    const rawText = response.text ?? '';
-    const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+        const aiResponse = await Promise.race([aiPromise, timeoutPromise]);
 
-    const groundingSources = groundingChunks
-      .map((chunk) => {
-        const uri = sanitizeHttpUrl(chunk.web?.uri);
-        const title = sanitizeText(chunk.web?.title, 180) || 'Sumber Pencarian';
-        return uri ? { title, uri } : null;
-      })
-      .filter((item): item is { title: string; uri: string } => item !== null);
+        const parsed = JSON.parse(aiResponse.text || '[]') as Array<Record<string, unknown>>;
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            const idx = Number(item.index);
+            if (Number.isInteger(idx) && idx >= 0 && idx < combinedSeeds.length) {
+              enrichedByIndex.set(idx, {
+                matchScore: clampScore(item.matchScore),
+                matchedSkills: sanitizeStringArray(item.matchedSkills, 10),
+                missingSkills: sanitizeStringArray(item.missingSkills, 8),
+                requirementsSummary: sanitizeText(item.requirementsSummary, 450),
+                requirementVerdict: sanitizeText(item.requirementVerdict, 500),
+                coverLetterDraft: sanitizeText(item.coverLetterDraft, 1200),
+              });
+            }
+          }
+        }
+      } catch (aiErr) {
+        const formatted = formatGeminiError(aiErr);
+        aiNotice =
+          formatted.status === 429
+            ? 'Lowongan berhasil diambil langsung dari LinkedIn. Analisis AI sementara dilewati karena kuota Gemini API sedang penuh.'
+            : 'Lowongan berhasil diambil langsung dari LinkedIn. Analisis AI sementara tidak tersedia (menggunakan pencocokan skill otomatis).';
+      }
+    }
 
-    const parsedItems = extractJsonArrayFromText(rawText);
-
-    const jobs = parsedItems.map((item, idx) => {
-      const record = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-      const title = sanitizeText(record.title, 140) || role;
-      const company = sanitizeText(record.company, 120) || 'Perusahaan';
-      const jobLocation = sanitizeText(record.location, 100) || location;
-      const rawUrl = sanitizeHttpUrl(record.url);
-
-      const fallbackSearchUrl = `https://www.linkedin.com/jobs/search/?keywords=${encodeURIComponent(
-        `${title} ${company}`
-      )}&location=${encodeURIComponent(location)}`;
+    const jobs = combinedSeeds.map((seed, idx) => {
+      const aiData = enrichedByIndex.get(idx);
+      const fallback = buildDeterministicMatch(
+        seed,
+        role,
+        skills,
+        mustHaveRequirements,
+        experienceSummary,
+        fullName
+      );
 
       return {
         id: `job_${Date.now()}_${idx}`,
-        title,
-        company,
-        location: jobLocation,
-        workMode: sanitizeText(record.workMode, 40) || 'Hybrid',
-        source: sanitizeText(record.source, 60) || (sourceScope === 'linkedin' ? 'LinkedIn' : 'Web'),
-        url: rawUrl || fallbackSearchUrl,
-        postedHint: sanitizeText(record.postedHint, 60) || 'Terbaru',
-        requirementsSummary: sanitizeText(record.requirementsSummary, 500) || '-',
-        matchScore: clampScore(record.matchScore),
-        matchedSkills: sanitizeStringArray(record.matchedSkills, 12),
-        missingSkills: sanitizeStringArray(record.missingSkills, 10),
-        requirementVerdict: sanitizeText(record.requirementVerdict, 500) || '-',
-        coverLetterDraft: sanitizeText(record.coverLetterDraft, 1200) || '',
+        title: seed.title,
+        company: seed.company,
+        location: seed.location,
+        workMode: seed.workMode,
+        source: seed.source,
+        url: seed.url,
+        postedHint: seed.postedHint,
+        requirementsSummary: aiData?.requirementsSummary || fallback.requirementsSummary,
+        matchScore: aiData ? aiData.matchScore : fallback.matchScore,
+        matchedSkills:
+          aiData && aiData.matchedSkills.length > 0
+            ? aiData.matchedSkills
+            : fallback.matchedSkills,
+        missingSkills:
+          aiData && aiData.missingSkills.length > 0
+            ? aiData.missingSkills
+            : fallback.missingSkills,
+        requirementVerdict: aiData?.requirementVerdict || fallback.requirementVerdict,
+        coverLetterDraft: aiData?.coverLetterDraft || fallback.coverLetterDraft,
       };
     });
+
+    jobs.sort((a, b) => b.matchScore - a.matchScore);
+
+    const groundingSources = [
+      {
+        title: `LinkedIn Jobs: ${searchKeywords} (${normalizeLinkedInLocation(location)})`,
+        uri: `https://www.linkedin.com/jobs/search/?keywords=${encodeURIComponent(
+          searchKeywords
+        )}&location=${encodeURIComponent(normalizeLinkedInLocation(location))}`,
+      },
+      ...(sourceScope === 'all'
+        ? [
+            {
+              title: `Remotive Remote Jobs: ${searchKeywords}`,
+              uri: `https://remotive.com/remote-jobs?search=${encodeURIComponent(searchKeywords)}`,
+            },
+          ]
+        : []),
+    ];
 
     res.json({
       jobs,
       groundingSources,
+      aiNotice,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Gagal mencari lowongan kerja.';
-    const status = message.includes('GEMINI_API_KEY') ? 500 : 502;
-    res.status(status).json({ error: message });
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
   }
 });
 
@@ -311,8 +657,8 @@ Gunakan Bahasa Indonesia yang jelas untuk analisis dan ringkasan, dan sesuaikan 
       coverLetterDraft: sanitizeText(parsed.coverLetterDraft, 1500),
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Gagal menganalisis kecocokan lowongan.';
-    res.status(502).json({ error: message });
+    const formatted = formatGeminiError(error);
+    res.status(formatted.status).json({ error: formatted.message });
   }
 });
 

@@ -41,6 +41,7 @@ export const RadarView: React.FC<RadarViewProps> = ({
 
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [aiNotice, setAiNotice] = useState<string | null>(null);
   const [results, setResults] = useState<DiscoveredJob[]>([]);
   const [groundingSources, setGroundingSources] = useState<GroundingSource[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
@@ -65,6 +66,18 @@ export const RadarView: React.FC<RadarViewProps> = ({
   const isJobSaved = (job: DiscoveredJob) =>
     trackedKeys.has(`${job.company.toLowerCase()}::${job.title.toLowerCase()}`);
 
+  const parseJsonSafely = async (response: Response) => {
+    const rawText = await response.text();
+    if (!rawText.trim()) {
+      throw new Error(`Server tidak mengembalikan data (HTTP ${response.status}). Silakan coba lagi.`);
+    }
+    try {
+      return JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      throw new Error(`Respons server tidak valid (HTTP ${response.status}). Silakan coba lagi.`);
+    }
+  };
+
   const handleSearch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const target = roleQuery.trim() || profile.targetRole.trim();
@@ -75,6 +88,7 @@ export const RadarView: React.FC<RadarViewProps> = ({
 
     setIsSearching(true);
     setSearchError(null);
+    setAiNotice(null);
     setHasSearched(true);
 
     try {
@@ -90,16 +104,22 @@ export const RadarView: React.FC<RadarViewProps> = ({
           mustHaveRequirements: profile.mustHaveRequirements,
           experienceSummary: profile.experienceSummary,
           extraKeywords: extraKeywords.trim(),
+          fullName: profile.fullName,
         }),
       });
 
-      const data = await response.json();
+      const data = await parseJsonSafely(response);
       if (!response.ok) {
-        throw new Error(data.error || 'Gagal mencari lowongan kerja.');
+        throw new Error(
+          typeof data.error === 'string' ? data.error : 'Gagal mencari lowongan kerja.'
+        );
       }
 
-      setResults(Array.isArray(data.jobs) ? data.jobs : []);
-      setGroundingSources(Array.isArray(data.groundingSources) ? data.groundingSources : []);
+      setResults(Array.isArray(data.jobs) ? (data.jobs as DiscoveredJob[]) : []);
+      setGroundingSources(
+        Array.isArray(data.groundingSources) ? (data.groundingSources as GroundingSource[]) : []
+      );
+      setAiNotice(typeof data.aiNotice === 'string' ? data.aiNotice : null);
     } catch (err) {
       setSearchError(err instanceof Error ? err.message : 'Terjadi kesalahan saat mencari lowongan.');
     } finally {
@@ -130,9 +150,11 @@ export const RadarView: React.FC<RadarViewProps> = ({
         }),
       });
 
-      const data = await response.json();
+      const data = await parseJsonSafely(response);
       if (!response.ok) {
-        throw new Error(data.error || 'Gagal menganalisis lowongan.');
+        throw new Error(
+          typeof data.error === 'string' ? data.error : 'Gagal menganalisis lowongan.'
+        );
       }
 
       const analyzedJob: DiscoveredJob = {
@@ -144,12 +166,15 @@ export const RadarView: React.FC<RadarViewProps> = ({
         source: manualUrl.includes('linkedin.com') ? 'LinkedIn' : 'Manual Paste',
         url: getSafeExternalUrl(manualUrl) || 'https://www.linkedin.com/jobs/',
         postedHint: 'Analisa Manual',
-        requirementsSummary: data.requirementsSummary || '-',
+        requirementsSummary:
+          typeof data.requirementsSummary === 'string' ? data.requirementsSummary : '-',
         matchScore: Number(data.matchScore) || 0,
-        matchedSkills: Array.isArray(data.matchedSkills) ? data.matchedSkills : [],
-        missingSkills: Array.isArray(data.missingSkills) ? data.missingSkills : [],
-        requirementVerdict: data.requirementVerdict || '-',
-        coverLetterDraft: data.coverLetterDraft || '',
+        matchedSkills: Array.isArray(data.matchedSkills) ? (data.matchedSkills as string[]) : [],
+        missingSkills: Array.isArray(data.missingSkills) ? (data.missingSkills as string[]) : [],
+        requirementVerdict:
+          typeof data.requirementVerdict === 'string' ? data.requirementVerdict : '-',
+        coverLetterDraft:
+          typeof data.coverLetterDraft === 'string' ? data.coverLetterDraft : '',
       };
 
       setResults((prev) => [analyzedJob, ...prev]);
@@ -326,6 +351,12 @@ export const RadarView: React.FC<RadarViewProps> = ({
             <p className="font-medium">Pencarian belum berhasil</p>
             <p className="mt-0.5 text-red-700">{searchError}</p>
           </div>
+        </div>
+      )}
+
+      {aiNotice && !searchError && (
+        <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs sm:text-sm text-amber-900">
+          {aiNotice}
         </div>
       )}
 

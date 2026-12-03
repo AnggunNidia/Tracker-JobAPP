@@ -1,18 +1,35 @@
 import type { TrackedApplication, UserProfile } from '../types';
 
-const PROFILE_KEY = 'karirradar_profile_v1';
+const PROFILE_KEY = 'karirradar_profile_v2';
 const APPLICATIONS_KEY = 'karirradar_applications_v1';
 
 export const DEFAULT_PROFILE: UserProfile = {
-  fullName: 'Kandidat',
-  targetRole: 'Frontend Engineer',
-  preferredLocation: 'Jakarta / Remote Indonesia',
-  workMode: 'Hybrid',
+  fullName: 'Anggun Nidia Egianta',
+  targetRole: 'Data Analyst',
+  preferredLocation: 'Indonesia',
+  workMode: 'All',
   expectedSalary: '',
-  skills: ['React', 'TypeScript', 'Tailwind CSS', 'Next.js', 'REST API'],
-  mustHaveRequirements: 'Maksimal 3 tahun pengalaman, mendukung kerja hybrid atau remote, tech stack modern.',
+  skills: [
+    'Microsoft Excel',
+    'PostgreSQL',
+    'SQL',
+    'Power BI',
+    'DAX',
+    'Python',
+    'Pandas',
+    'Matplotlib',
+    'Google Sheets',
+    'Google Apps Script',
+    'SAP',
+    'Data Cleaning',
+    'Data Validation',
+    'Pivot Table',
+    'Operational Reporting',
+  ],
+  mustHaveRequirements:
+    'Entry-level / Junior Data Analyst, Data Operations, atau Reporting Analyst (0–2 tahun pengalaman), fokus pada analisis data, validasi data, Excel/SQL/Power BI, dan pelaporan operasional.',
   experienceSummary:
-    'Pengalaman membangun aplikasi web modern dengan React dan TypeScript, integrasi API, optimasi performa antarmuka, dan kolaborasi lintas tim produk.',
+    'Lulusan Matematika UIN Sultan Syarif Kasim Riau (IPK 3.40/4.00) dengan pengalaman Data Analyst Intern di PT Digital SawitPro (membangun FFB Daily Work Portal dengan Google Sheets & Apps Script, validasi data, dan pelaporan operasional) serta Accounting Intern di PT. Bhumireksa Nusa Sejati – Minamas Plantation (memproses 300+ transaksi di SAP dan rekonsiliasi laporan). Berpengalaman mengerjakan proyek analisis penjualan (2.500 transaksi di Excel), analisis risiko kredit (32.000+ data dengan PostgreSQL & Power BI/DAX), dan analisis konten Netflix (8.800+ data dengan Python & Pandas).',
 };
 
 export function loadProfile(): UserProfile {

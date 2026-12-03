@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Plus, X, Check } from 'lucide-react';
 import type { UserProfile, WorkMode } from '../types';
+import { DEFAULT_PROFILE } from '../utils/storage';
 
 interface ProfileViewProps {
   profile: UserProfile;
@@ -245,12 +246,26 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             )}
           </div>
 
-          <button
-            type="submit"
-            className="px-5 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            Simpan Profil
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setDraft(DEFAULT_PROFILE);
+                onSaveProfile(DEFAULT_PROFILE);
+                setSavedNotice(true);
+                setTimeout(() => setSavedNotice(false), 2600);
+              }}
+              className="px-3.5 py-2 text-xs sm:text-sm font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              Muat Ulang dari CV
+            </button>
+            <button
+              type="submit"
+              className="px-5 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              Simpan Profil
+            </button>
+          </div>
         </div>
       </form>
     </div>
